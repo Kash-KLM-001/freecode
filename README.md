@@ -58,6 +58,30 @@ The glibc build links `libm`; the bionic build does not need it. Neither build
 requires a system-wide libcurl (that remains the optional `make libcurl`
 target).
 
+### Android x86 and x86_64
+
+The Makefile also has bionic targets for Android's 32-bit and 64-bit x86 ABIs.
+They need the Android NDK clang wrappers (`i686-linux-android*-clang` and
+`x86_64-linux-android*-clang`):
+
+```sh
+make android-x86        # freecode-x86, kmodels-x86
+make android-x86_64     # freecode-x86_64, kmodels-x86_64
+make android-x86-both   # both ABIs
+./scripts/build-android-x86.sh   # builds both and checks which wrappers exist
+```
+
+If the NDK is not in `PATH`, point the Makefile at the wrappers:
+
+```sh
+make android-x86-both \
+  BIONIC_X86_CC=$NDK/toolchains/llvm/prebuilt/linux-x86_64/bin/i686-linux-android21-clang \
+  BIONIC_X86_64_CC=$NDK/toolchains/llvm/prebuilt/linux-x86_64/bin/x86_64-linux-android21-clang
+```
+
+`ANDROID_API=21` selects the API level used in the default wrapper names. The
+x86 targets are not part of `all`; a host without the NDK cannot build them.
+
 ## Free model selector
 
 `scripts/select-free-model.sh` checks the live Kilo catalog and prints only
@@ -92,14 +116,14 @@ catalog/selection code at startup, so the script and the UI agree.
 
 ## Team mode
 
-The sidebar lists every model slot with:
+Model slots appear as a compact top navbar, with the focused slot highlighted:
 
 ```text
-> planner/plan idle 7/7 kilo-auto/free
-  reviewer/review idle 7/7 reflection/beam-free
+ slots >planner| reviewer| m3
 ```
 
-`seen/total` is the synchronization cursor. Every slot reads the same
+The full-width transcript sits below the navbar. `seen/total` is the
+synchronization cursor. Every slot reads the same
 append-only team log. In broadcast mode, a round is serialized: slot 0 answers,
 then slot 1, and so on, so every model sees earlier replies. In focus mode only
 the focused slot answers, but all slots still advance their sync cursor.
@@ -217,6 +241,8 @@ full frontend stack. Use `/threshold`, `/compact`, and `/rotate` to control it.
 - Token/cost/rate usage tracking, auto-compaction, model rotation
 - Automatic persistent chat memory with restored agent context
 - Portable glibc and bionic builds with explicit `make` targets
+- Android x86 / x86_64 bionic build targets with NDK wrapper overrides
+- Live-catalog repair of restored slots plus per-slot model rotation/retry on 404
 
 ## Scope
 

@@ -5,6 +5,10 @@
 /kmodels-bionic
 /freecode-glibc
 /kmodels-glibc
+/freecode-x86
+/kmodels-x86
+/freecode-x86_64
+/kmodels-x86_64
 /freecode-asan
 *.o
 *.a

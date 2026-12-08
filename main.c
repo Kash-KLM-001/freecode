@@ -44,15 +44,24 @@ enum {
     STYLE_COUNT = 7
 };
 
+/* Cold, dark 256-color palette: near-black blue background with ice/steel
+ * foregrounds. Every style carries the background so cell diffs never fall
+ * back to the terminal's (possibly warm) default colour. */
 static const char *const SGR[STYLE_COUNT] = {
-    "\033[0m", "\033[2m", "\033[36m", "\033[32m",
-    "\033[33m", "\033[31m", "\033[1;36m"
+    "\033[48;5;233;38;5;252m",   /* default: near-white on near-black blue */
+    "\033[48;5;233;38;5;244m",   /* dim: slate gray */
+    "\033[48;5;233;1;38;5;117m", /* header: icy cyan */
+    "\033[48;5;233;38;5;111m",   /* user: frost blue */
+    "\033[48;5;233;38;5;153m",   /* assistant: pale ice */
+    "\033[48;5;233;38;5;109m",   /* status: steel blue */
+    "\033[48;5;233;1;38;5;159m"  /* bold: bright ice */
 };
 
 #define CELL_CONT ((wchar_t)0)
 #define NO_SLOT ((size_t)-1)
 #define MAX_LOG_MSGS 600
 #define COMPACTION_KEEP 64
+#define MODEL_RETRIES 3
 
 /* Chat memory is written automatically; these track the pending save. */
 static int g_mem_dirty = 0;
@@ -458,6 +467,7 @@ typedef struct {
     char *stub_target;
     size_t stub_total, stub_pos;
     size_t prompt_est;
+    int retries;
 } TeamRun;
 
 typedef struct {
@@ -500,10 +510,18 @@ static void input_clear(void)
 
 /* ---------- model discovery and team ---------- */
 
+/* Used only when live discovery fails. Keep this in sync with models that
+ * currently exist in the anonymous Kilo catalog; a stale ID here is exactly
+ * what made slot m3 return 404. Rotation below is the real safety net. */
 static const char *const FALLBACK_FREE[] = {
     "kilo-auto/free",
-    "reflection/beam-free",
-    "poolside/laguna-s-2.1:free"
+    "nvidia/nemotron-3.5-lightning:free",
+    "google/gemma-4-31b-it:free",
+    "recursive/flint-v1.1:free",
+    "particle-ai/particle-1:free",
+    "liquid/lfm-3-1.7b:free",
+    "openrouter/free",
+    "nvidia/nemotron-3-ultra-550b-a55b:free"
 };
 
 /* ---------- automatic chat memory ---------- */
@@ -870,6 +888,41 @@ static const char *pool_model_at(size_t i)
     return g_pool.candidates[i % g_pool.ncandidates];
 }
 
+/* True when the ID still exists in the freshly fetched catalog (or in the
+ * selected free candidates). Restored chat memory can contain IDs that Kilo
+ * has since retired; those are the ones that 404 forever. */
+static int pool_model_known(const char *model)
+{
+    if (!model) return 0;
+    for (size_t i = 0; i < g_pool.ncandidates; i++)
+        if (strcmp(g_pool.candidates[i], model) == 0) return 1;
+    for (size_t i = 0; i < g_pool.catalog.n; i++)
+        if (g_pool.catalog.v[i].id && strcmp(g_pool.catalog.v[i].id, model) == 0)
+            return 1;
+    return 0;
+}
+
+static void repair_kilo_slot_models(Team *t)
+{
+    if (!t || !g_pool.discovered || !g_pool.ncandidates) return;
+    if (config_provider_kind(&g_cfg) != PROV_KILO) return;
+    if (g_cfg.api_key && *g_cfg.api_key) return;
+
+    for (size_t i = 0; i < t->n; i++) {
+        ModelSlot *ms = &t->v[i];
+        if (pool_model_known(ms->model)) continue;
+        const char *repl = pool_model_at(i);
+        char msg[384];
+        snprintf(msg, sizeof(msg),
+                 "slot %s: model %s is no longer offered; switched to %s",
+                 ms->name, ms->model ? ms->model : "-", repl);
+        free(ms->model);
+        ms->model = xstrdup(repl);
+        team_log_sys(t, msg);
+        g_mem_dirty = 1;
+    }
+}
+
 static size_t team_find(Team *t, const char *name)
 {
     if (!t || !name) return NO_SLOT;
@@ -984,6 +1037,43 @@ static void team_build_messages(Team *t, size_t upto, ChatMsgs *out)
                          : t->log.v[i].kind == MSG_SYSTEM ? "system" : "assistant";
         chatmsgs_add(out, role, t->log.v[i].text);
     }
+}
+
+/* Advance one slot to the next free candidate. This is deliberately per-slot:
+ * a single dead model (for example the old m3 fallback) must not force every
+ * other slot to change model. */
+static void slot_next_model(ModelSlot *ms)
+{
+    if (!ms || !ms->model || g_pool.ncandidates < 2) return;
+    size_t idx = 0;
+    int found = 0;
+    for (size_t k = 0; k < g_pool.ncandidates; k++) {
+        if (strcmp(g_pool.candidates[k], ms->model) == 0) {
+            idx = k;
+            found = 1;
+            break;
+        }
+    }
+    for (size_t step = 1; step <= g_pool.ncandidates; step++) {
+        const char *cand = g_pool.candidates[(idx + step) % g_pool.ncandidates];
+        if (strcmp(cand, ms->model) != 0) {
+            free(ms->model);
+            ms->model = xstrdup(cand);
+            return;
+        }
+    }
+    if (!found) {
+        free(ms->model);
+        ms->model = xstrdup(g_pool.candidates[0]);
+    }
+}
+
+static int model_error_status(int status)
+{
+    /* Missing model (404) is the original m3 bug. 400/403/410/422 generally
+     * mean this model ID is unusable for this request, so try the next one. */
+    return status == 400 || status == 403 || status == 404 ||
+           status == 410 || status == 422;
 }
 
 static void rotate_models(int log_it)
@@ -1276,6 +1366,36 @@ static void compact_tick(void)
     if (n < 0 || http_stream_eof(g_compact.req)) compact_finish();
 }
 
+static void drop_failed_message(size_t idx)
+{
+    if (idx >= g_team.log.n) return;
+    Msg *m = &g_team.log.v[idx];
+    free(m->text);
+    memset(m, 0, sizeof(*m));
+    if (idx + 1 == g_team.log.n) g_team.log.n = idx;
+    for (size_t i = 0; i < g_team.n; i++) {
+        if (g_team.v[i].seen > g_team.log.n) g_team.v[i].seen = g_team.log.n;
+    }
+}
+
+static void team_retry_job(size_t failed_message, const char *note)
+{
+    TeamRun *r = &g_run;
+    if (r->req) { http_stream_free(r->req); r->req = NULL; }
+    chat_parser_free(&r->parser);
+    chat_parser_init(&r->parser);
+    free(r->stub_target);
+    r->stub_target = NULL;
+    r->stub = 0;
+    r->started = 0;
+    r->stub_pos = 0;
+    r->stub_total = 0;
+    r->message = NO_SLOT;
+    drop_failed_message(failed_message);
+    if (note && *note) team_log_sys(&g_team, note);
+    team_start_job();
+}
+
 static void run_finish_job(void)
 {
     TeamRun *r = &g_run;
@@ -1287,10 +1407,28 @@ static void run_finish_job(void)
 
     const char *text = chat_parser_text(&r->parser);
     if ((status < 200 || status >= 300) || r->parser.error) {
+        /* A retired/unusable model must not poison the round: rotate just this
+         * slot and retry the same turn before surfacing an error. */
+        if (ms && model_error_status(status) &&
+            g_pool.ncandidates > 1 && r->retries < MODEL_RETRIES) {
+            char note[384];
+            char *old_model = xstrdup(ms->model ? ms->model : "-");
+            slot_next_model(ms);
+            r->retries++;
+            snprintf(note, sizeof(note),
+                     "slot %s: %s unavailable (HTTP %d), retrying with %s",
+                     ms->name, old_model, status, ms->model);
+            free(old_model);
+            free(err);
+            g_mem_dirty = 1;
+            team_retry_job(r->message, note);
+            return;
+        }
         char e[256];
         snprintf(e, sizeof(e), " [error %d: %s]", status,
                  r->parser.error_msg ? r->parser.error_msg : (err ? err : "request failed"));
-        msg_append(&g_team.log.v[r->message], e, strlen(e));
+        if (r->message < g_team.log.n)
+            msg_append(&g_team.log.v[r->message], e, strlen(e));
         if (status == 402 || status == 429 ||
             str_contains_ci(e, "rate") || str_contains_ci(e, "balance")) {
             g_rate_warned = 1;
@@ -1315,6 +1453,7 @@ static void run_finish_job(void)
     if (usage_should_compact(&g_usage, ms ? ms->model : "kilo-auto/free", 512))
         g_compact_after_run = 1;
     r->pos++;
+    r->retries = 0;
     if (r->pos < r->n) {
         chat_parser_free(&r->parser);
         chat_parser_init(&r->parser);
@@ -1547,6 +1686,8 @@ static int run_command(App *a, Stream *st, int *team_mode, int *dirty,
         cmd_models();
     } else if (strcmp(cmd, "discover") == 0) {
         discover_models(0);
+        repair_kilo_slot_models(&g_team);
+        provider_reconfigure();
     } else if (strcmp(cmd, "model") == 0) {
         const char *model = next_token(&p);
         if (model && g_team.n) {
@@ -1816,62 +1957,58 @@ static void render(App *a, Screen *s, Stream *st, int team_mode,
                  g_cfg.provider, model, total ? used * 100 / total : 0, a->cur + 1, a->n);
     }
     screen_text(s, 0, 0, header, strlen(header), ST_HEADER);
+    /* Compact top navbar: slot tabs in team mode, session tabs locally. */
     if (s->rows > 1) {
-        for (int x = 0; x < s->cols; x++) screen_put(s, x, 1, '-', ST_DIM);
+        int nav_y = 1;
+        int x = 0;
+        const char *lead = team_mode ? " slots " : " sessions ";
+        screen_text(s, 0, nav_y, lead, strlen(lead), ST_DIM);
+        x = (int)strlen(lead);
+        if (team_mode) {
+            for (size_t i = 0; i < g_team.n && x < s->cols; i++) {
+                ModelSlot *ms = &g_team.v[i];
+                char tab[96];
+                snprintf(tab, sizeof(tab), "%s%s", ms->name, ms->busy ? "*" : "");
+                size_t tw = text_width(tab, strlen(tab));
+                if (x + (int)tw + 2 > s->cols) break;
+                uint8_t style = i == g_team.focus ? ST_BOLD : ST_DIM;
+                screen_put(s, x++, nav_y, i == g_team.focus ? '>' : ' ', style);
+                screen_text(s, x, nav_y, tab, strlen(tab), style);
+                x += (int)tw;
+                if (i + 1 < g_team.n && x < s->cols) screen_put(s, x++, nav_y, '|', ST_DIM);
+            }
+        } else {
+            for (size_t i = 0; i < a->n && x < s->cols; i++) {
+                char tab[192];
+                snprintf(tab, sizeof(tab), "%zu:%s", i + 1,
+                         a->v[i].title ? a->v[i].title : "untitled");
+                int avail = s->cols - x - 3;
+                if (avail < 4) break;
+                char *fit = preview_text(tab, strlen(tab), (size_t)avail);
+                uint8_t style = i == a->cur ? ST_BOLD : ST_DIM;
+                screen_put(s, x++, nav_y, i == a->cur ? '>' : ' ', style);
+                screen_text(s, x, nav_y, fit, strlen(fit), style);
+                x += (int)text_width(fit, strlen(fit));
+                free(fit);
+                if (i + 1 < a->n && x < s->cols) screen_put(s, x++, nav_y, '|', ST_DIM);
+            }
+        }
+    }
+    if (s->rows > 2) {
+        for (int x = 0; x < s->cols; x++) screen_put(s, x, 2, '-', ST_DIM);
     }
 
-    int body_y0 = 2;
+    int body_y0 = s->rows >= 6 ? 3 : 1;
     int status_y = s->rows > 3 ? s->rows - 2 : 1;
     int prompt_y = s->rows > 1 ? s->rows - 1 : 0;
+    if (body_y0 > status_y) body_y0 = status_y;
     int body_rows = status_y - body_y0;
     if (body_rows < 1) body_rows = 1;
 
-    int sidebar_w = 0;
-    if (team_mode) {
-        if (s->cols >= 88) sidebar_w = 36;
-        else if (s->cols >= 62) sidebar_w = 24;
-    } else {
-        if (s->cols >= 70) sidebar_w = 24;
-        else if (s->cols >= 50) sidebar_w = 16;
-    }
-    if (sidebar_w > 0) {
-        int list_h = body_rows - 1;
-        if (team_mode) {
-            screen_text(s, 1, body_y0, " MODELS (free/no-auth)", strlen(" MODELS (free/no-auth)"), ST_BOLD);
-            size_t start = g_team.n > (size_t)list_h ? g_team.n - (size_t)list_h : 0;
-            for (size_t i = start; i < g_team.n && list_h > 0; i++) {
-                int y = body_y0 + 1 + (int)(i - start);
-                if (y >= status_y) break;
-                ModelSlot *ms = &g_team.v[i];
-                uint8_t style = i == g_team.focus ? ST_BOLD : ST_DIM;
-                screen_put(s, 1, y, i == g_team.focus ? '>' : ' ', style);
-                char line[256];
-                snprintf(line, sizeof(line), "%s/%s %s %zu/%zu %s", ms->name, ms->role,
-                         ms->busy ? "busy" : "idle", ms->seen, g_team.log.n, ms->model);
-                char *fit = preview_text(line, strlen(line), (size_t)(sidebar_w - 3));
-                screen_text(s, 3, y, fit, strlen(fit), style);
-                free(fit);
-            }
-        } else {
-            screen_text(s, 1, body_y0, " SESSIONS", strlen(" SESSIONS"), ST_BOLD);
-            size_t start = a->n > (size_t)list_h ? a->n - (size_t)list_h : 0;
-            for (size_t i = start; i < a->n && list_h > 0; i++) {
-                int y = body_y0 + 1 + (int)(i - start);
-                if (y >= status_y) break;
-                uint8_t style = i == a->cur ? ST_BOLD : ST_DIM;
-                screen_put(s, 1, y, i == a->cur ? '>' : ' ', style);
-                char *title = preview_text(a->v[i].title, strlen(a->v[i].title),
-                                           (size_t)(sidebar_w - 3));
-                screen_text(s, 3, y, title, strlen(title), style);
-                free(title);
-            }
-        }
-        for (int y = body_y0; y < status_y; y++) screen_put(s, sidebar_w - 1, y, '|', ST_DIM);
-    }
-
-    int x0 = sidebar_w;
+    /* Transcript now uses the full width below the navbar. */
+    int x0 = 1;
     int width = s->cols - x0;
-    if (width < 2) width = 2;
+    if (width < 2) { x0 = 0; width = s->cols; }
     Session *view = team_mode ? &g_team.log : &a->v[a->cur];
     size_t *scrollp = team_mode ? &g_team.scroll : &a->scroll;
     size_t total_lines = 0;
@@ -1891,8 +2028,6 @@ static void render(App *a, Screen *s, Stream *st, int team_mode,
         ? " local-stub | memory auto-save | streaming | Ctrl+T team | Ctrl+P commands | /help"
         : " ready | memory auto-save | Ctrl+T team | Ctrl+P commands | /help";
     screen_text(s, 0, status_y, status, strlen(status), ST_STATUS);
-
-    if (s->rows > 2) for (int x = 0; x < s->cols; x++) screen_put(s, x, status_y + 1, '-', ST_DIM);
 
     if (input_len == 0) {
         const char *hint = team_mode
@@ -1997,6 +2132,9 @@ int main(void)
     if (mem_rc < 0) team_log_sys(&g_team, "chat memory load failed; starting fresh");
     g_mem_dirty = mem_rc < 0;
     g_mem_last_save = time(NULL);
+    /* Restored slots may point at retired free models; fix them against the
+     * catalog fetched above before the first request can 404. */
+    repair_kilo_slot_models(&g_team);
     provider_reconfigure();
 
     Stream stream;

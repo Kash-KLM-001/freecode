@@ -19,6 +19,13 @@ BIONIC_CC ?= $(CC)
 BIONIC_CFLAGS = $(STD) $(CFLAGS) $(WARN) $(DEFS)
 BIONIC_LIBS =
 
+# Android x86 / x86_64 targets use bionic via the NDK clang wrappers. Set
+# BIONIC_X86_CC / BIONIC_X86_64_CC if the wrappers are not in PATH:
+#   make android-x86 BIONIC_X86_CC=$NDK/toolchains/llvm/prebuilt/*/bin/i686-linux-android21-clang
+ANDROID_API ?= 21
+BIONIC_X86_CC ?= i686-linux-android$(ANDROID_API)-clang
+BIONIC_X86_64_CC ?= x86_64-linux-android$(ANDROID_API)-clang
+
 ifeq ($(HOST_GLIBC),yes)
 # Native glibc: no sysroot or custom linker invocations needed.
 GLIBC_CC = $(CC)
@@ -55,7 +62,8 @@ GLIBC_LIBS = -L$(GLIBC_CRT_DIR) -l:libc.so.6 -l:libm.so.6 \
 	-Wl,-rpath,$(GLIBC_CRT_DIR)
 endif
 
-.PHONY: all bionic glibc both kmodels libcurl models test clean
+.PHONY: all bionic glibc both kmodels libcurl models test clean \
+	android-x86 android-x86_64 android-x86-both
 
 all: freecode kmodels
 	@chmod +x scripts/select-free-model.sh
@@ -89,6 +97,29 @@ kmodels-glibc: $(MODEL_SRC) $(HEADERS)
 
 both: bionic glibc
 
+# Android x86 (32-bit) and x86_64 (64-bit) bionic builds. These need an NDK
+# clang wrapper; they are intentionally not part of `all` because a native
+# host without the NDK cannot build them.
+android-x86: freecode-x86 kmodels-x86
+	@chmod +x scripts/select-free-model.sh
+
+freecode-x86: $(APP_SRC) $(HEADERS)
+	$(BIONIC_X86_CC) $(BIONIC_CFLAGS) $(APP_SRC) -o $@ $(BIONIC_LIBS)
+
+kmodels-x86: $(MODEL_SRC) $(HEADERS)
+	$(BIONIC_X86_CC) $(BIONIC_CFLAGS) $(MODEL_SRC) -o $@ $(BIONIC_LIBS)
+
+android-x86_64: freecode-x86_64 kmodels-x86_64
+	@chmod +x scripts/select-free-model.sh
+
+freecode-x86_64: $(APP_SRC) $(HEADERS)
+	$(BIONIC_X86_64_CC) $(BIONIC_CFLAGS) $(APP_SRC) -o $@ $(BIONIC_LIBS)
+
+kmodels-x86_64: $(MODEL_SRC) $(HEADERS)
+	$(BIONIC_X86_64_CC) $(BIONIC_CFLAGS) $(MODEL_SRC) -o $@ $(BIONIC_LIBS)
+
+android-x86-both: android-x86 android-x86_64
+
 # Optional build that links libcurl for synchronous requests. The default
 # build has no linked third-party dependencies.
 libcurl: clean
@@ -105,4 +136,5 @@ test: all
 
 clean:
 	rm -f freecode kmodels freecode-bionic kmodels-bionic \
-		freecode-glibc kmodels-glibc freecode-asan
+		freecode-glibc kmodels-glibc freecode-asan \
+		freecode-x86 kmodels-x86 freecode-x86_64 kmodels-x86_64
